@@ -18,8 +18,7 @@ T2TPacker 是 Python 实时数据压缩中间件。采集端通过 WebSocket 发
 ### Windows
 
 ```bat
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+pip install -r requirements.txt
 .\start.bat
 ```
 
@@ -28,9 +27,8 @@ py -3 -m venv .venv
 ### macOS 和 Linux
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m t2tpacker
+python -m pip install -r requirements.txt
+python -m t2tpacker
 ```
 
 ### 交互式启动
@@ -74,13 +72,9 @@ compression:
 
 ```bash
 # 压缩端
-.venv/bin/python -m t2tpacker serve --non-interactive --config algorithm/example.yaml
+python -m t2tpacker serve --non-interactive --config algorithm/example.yaml
 # 终端
-.venv/bin/python -m demo.terminal --config algorithm/example.yaml --show-data
+python -m demo.terminal --config algorithm/example.yaml --show-data
 # 采集端
-.venv/bin/python -m demo.collector --config algorithm/example.yaml --max-bytes 64 --count 3
+python -m demo.collector --config algorithm/example.yaml --max-bytes 64 --count 3
 ```
-
-- [使用与设备接入](doc/usage.md)
-- [插件命名、版本兼容与终端解码](doc/plugins.md)
-- [后续版本路线图](doc/roadmap.md)
