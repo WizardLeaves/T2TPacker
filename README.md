@@ -2,7 +2,7 @@
 
 ![T2TPacker 实时数据压缩中间件，金属鱼正在打包数据](assets/banner.jpg)
 
-T2TPacker 是 Python 实时数据压缩中间件。采集端通过 WebSocket 发送数据，压缩端逐批处理并封装，终端通过另一条 WebSocket 连接接收并复原数据。
+T2TPacker 是 Python 实时数据压缩中间件。采集端发送原始数据，压缩端逐批处理并封装，终端接收并复原数据。采集端和终端可分别选择 WebSocket、HTTP/1.1 或 HTTP/2。
 
 **可自定义压缩算法**。在 YAML 中登记 Python 插件，压缩端启动时即可在 `gzip`、`none` 和已登记的算法之间选择。[自定义算法接入教程](#接入自定义压缩算法)
 
@@ -36,6 +36,19 @@ python -m t2tpacker
 首次启动时，如果当前目录没有 `config.yaml`，压缩端会询问是否修改采集端和终端的监听 IP。每次启动时选择 `1` 使用 `gzip`，或选择 `2` 使用 `none`。直接回车沿用上次保存的模式，首次默认 `gzip`。选定的模式会写入本地配置。
 
 用另外两个命令行窗口运行 `python -m demo.terminal` 和 `python -m demo.collector`。采集端连续发送随机大小的批次，`--max-bytes` 可设置单批上限，默认 1 MiB。终端显示累计接收量和复原量，添加 `--show-data` 可同时查看复原内容。连接失败或断开时，两端会等待并自动重连。三个进程均可按 Ctrl+C 退出。[三端演示命令](doc/usage.md#三端演示)
+
+### 选择连接协议
+
+默认使用 `websocket`。在同一份 YAML 中分别设置 `collector.protocol` 和 `terminal.protocol`，可选择 `http`（HTTP/1.1）或 `http2`（明文 HTTP/2，h2c），也可混用。例如，采集端用 HTTP/1.1，终端用 HTTP/2。
+
+```yaml
+collector:
+  protocol: http
+terminal:
+  protocol: http2
+```
+
+已有环境可运行 `python -m pip install -r requirements.txt` 获取 HTTP 依赖。保存配置后，压缩端、采集端和终端使用同一份 YAML 启动。[HTTP 请求与流式格式](doc/usage.md#http-接入)
 
 ## 接入自定义压缩算法
 

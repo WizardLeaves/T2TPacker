@@ -24,7 +24,8 @@ class DemoTrafficTests(unittest.IsolatedAsyncioTestCase):
     async def test_collector_totals_follow_random_batch_sizes(self):
         socket = AsyncMock()
 
-        async def run_session(url, session):
+        async def run_session(url, session, *, protocol):
+            self.assertEqual(protocol, "websocket")
             self.assertTrue(await session(socket))
 
         output = StringIO()
@@ -47,7 +48,9 @@ class DemoTrafficTests(unittest.IsolatedAsyncioTestCase):
             encode_message(b"\xff\x00", Algorithm.GZIP),
         ]
 
-        async def run_session(url, session, *, max_size):
+        async def run_session(url, session, *, max_size, protocol, receiver):
+            self.assertEqual(protocol, "websocket")
+            self.assertTrue(receiver)
             self.assertFalse(await session(socket))
 
         for enabled in (False, True):

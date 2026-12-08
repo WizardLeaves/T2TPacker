@@ -1,9 +1,9 @@
 import argparse
 import asyncio
 import sys
+from collections.abc import AsyncIterable
 from pathlib import Path
 
-from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
 from t2tpacker.codecs import CodecRegistry
@@ -14,7 +14,9 @@ from ._connection import connect_to_compressor
 from ._traffic import TransferReport, format_bytes
 
 
-async def receive_batches(url: str, registry: CodecRegistry, show_data: bool = False) -> None:
+async def receive_batches(
+    url: str, registry: CodecRegistry, show_data: bool = False, *, protocol: str = "websocket",
+) -> None:
     received = restored = 0
     report = TransferReport()
 
@@ -24,7 +26,7 @@ async def receive_batches(url: str, registry: CodecRegistry, show_data: bool = F
             force=force,
         )
 
-    async def receive_session(socket: ClientConnection) -> bool:
+    async def receive_session(socket: AsyncIterable[str | bytes]) -> bool:
         nonlocal received, restored
         try:
             async for packet in socket:
@@ -42,7 +44,7 @@ async def receive_batches(url: str, registry: CodecRegistry, show_data: bool = F
                 show_totals(force=True)
         return False
 
-    await connect_to_compressor(url, receive_session, max_size=MAX_PACKET_SIZE)
+    await connect_to_compressor(url, receive_session, max_size=MAX_PACKET_SIZE, protocol=protocol, receiver=True)
 
 
 def main() -> int:
@@ -57,7 +59,9 @@ def main() -> int:
     try:
         config = load_demo_config(args.config)
         registry = config.build_registry()
-        asyncio.run(receive_batches(config.terminal.connect_url, registry, args.show_data))
+        asyncio.run(receive_batches(
+            config.terminal.connect_url, registry, args.show_data, protocol=config.terminal.protocol,
+        ))
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, WebSocketException) as exc:

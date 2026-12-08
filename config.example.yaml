@@ -1,10 +1,10 @@
 collector:
-  protocol: websocket
+  protocol: websocket  # websocket、http（HTTP/1.1）或 http2（HTTP/2 明文）
   host: 127.0.0.1
   port: 6767
 
 terminal:
-  protocol: websocket
+  protocol: websocket  # 可与采集端使用不同协议
   host: 127.0.0.1
   port: 7676
 

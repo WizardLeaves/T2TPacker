@@ -90,8 +90,13 @@ async def run(config: Config, registry: CodecRegistry, status: ConnectionStatus)
         status.message("按 Ctrl+C 退出")
         while True:
             try:
-                async with listen(config, registry, observer=show_waiting):
-                    await asyncio.Future()
+                async with listen(config, registry, observer=show_waiting) as http_tasks:
+                    if not http_tasks:
+                        await asyncio.Future()
+                    done, _ = await asyncio.wait(http_tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                    raise OSError("HTTP 监听已停止")
             except OSError as exc:
                 error = str(exc)
                 if error != last_error:

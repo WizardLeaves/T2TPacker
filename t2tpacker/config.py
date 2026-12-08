@@ -11,6 +11,7 @@ from .codecs import BUILTIN_NAMES, MAX_CODEC_NAME_SIZE, CodecRegistry, PluginCon
 
 
 DEFAULT_HOST = "127.0.0.1"
+SUPPORTED_PROTOCOLS = ("websocket", "http", "http2")
 
 
 class ConfigLoader(yaml.SafeLoader):
@@ -41,17 +42,26 @@ class Endpoint:
     port: int
 
     @property
+    def bind(self) -> str:
+        return self.authority(self.host)
+
+    def authority(self, host: str) -> str:
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{host}:{self.port}"
+
+    @property
+    def scheme(self) -> str:
+        return "ws" if self.protocol == "websocket" else "http"
+
+    @property
     def url(self) -> str:
-        host = f"[{self.host}]" if ":" in self.host else self.host
-        return f"ws://{host}:{self.port}"
+        return f"{self.scheme}://{self.bind}"
 
     @property
     def connect_url(self) -> str:
-        if self.host == "0.0.0.0":
-            return f"ws://127.0.0.1:{self.port}"
-        if self.host == "::":
-            return f"ws://[::1]:{self.port}"
-        return self.url
+        host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(self.host, self.host)
+        return f"{self.scheme}://{self.authority(host)}"
 
 
 @dataclass(frozen=True)
@@ -94,8 +104,8 @@ def read_host(value: object, name: str) -> str:
 def read_endpoint(value: object, name: str, default_port: int) -> Endpoint:
     values = read_mapping(value, name, {"protocol", "host", "port"})
     protocol = values.get("protocol", "websocket")
-    if protocol != "websocket":
-        raise ValueError(f"{name}.protocol must be websocket")
+    if protocol not in SUPPORTED_PROTOCOLS:
+        raise ValueError(f"{name}.protocol 必须是 websocket、http 或 http2")
 
     host = read_host(values.get("host", DEFAULT_HOST), f"{name}.host")
     port = values.get("port", default_port)
@@ -150,7 +160,7 @@ def parse_config(values: object) -> Config:
     })
     collector = read_role_endpoint(root, "collector", "upstream", 6767)
     terminal = read_role_endpoint(root, "terminal", "downstream", 7676)
-    if collector == terminal:
+    if collector.bind == terminal.bind:
         raise ValueError("采集端和终端必须使用不同的监听地址")
 
     compression = read_mapping(root.get("compression", {}), "compression", {

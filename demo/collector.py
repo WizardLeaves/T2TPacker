@@ -12,6 +12,7 @@ from t2tpacker.packet import MAX_MESSAGE_SIZE
 
 from ._config import load_demo_config
 from ._connection import connect_to_compressor
+from ._http import HTTPCollector
 from ._traffic import TransferReport, format_bytes
 
 
@@ -31,6 +32,7 @@ def generate_batch(size: int = MAX_MESSAGE_SIZE) -> str:
 
 async def send_batches(
     url: str, interval: float, batch_limit: int | None, max_bytes: int = MAX_MESSAGE_SIZE,
+    *, protocol: str = "websocket",
 ) -> None:
     batches = sent_bytes = 0
     report = TransferReport()
@@ -41,7 +43,7 @@ async def send_batches(
             force=force,
         )
 
-    async def send_session(socket: ClientConnection) -> bool:
+    async def send_session(socket: ClientConnection | HTTPCollector) -> bool:
         nonlocal batches, sent_bytes
         try:
             while True:
@@ -53,8 +55,8 @@ async def send_batches(
                 if batches == batch_limit:
                     return True
 
-                if not interval:
-                    await asyncio.sleep(0)
+                if not interval or isinstance(socket, HTTPCollector):
+                    await asyncio.sleep(interval)
                     continue
                 try:
                     await asyncio.wait_for(socket.wait_closed(), timeout=interval)
@@ -65,7 +67,7 @@ async def send_batches(
             if batches:
                 show_totals(force=True)
 
-    await connect_to_compressor(url, send_session)
+    await connect_to_compressor(url, send_session, protocol=protocol)
 
 
 def main() -> int:
@@ -87,7 +89,10 @@ def main() -> int:
 
     try:
         config = load_demo_config(args.config)
-        asyncio.run(send_batches(config.collector.connect_url, args.interval, args.count, args.max_bytes))
+        asyncio.run(send_batches(
+            config.collector.connect_url, args.interval, args.count, args.max_bytes,
+            protocol=config.collector.protocol,
+        ))
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, WebSocketException) as exc:

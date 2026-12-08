@@ -1,2 +1,4 @@
 websockets>=15.0.1,<17
 PyYAML>=6.0.3,<7
+hypercorn>=0.18,<0.19
+httpx[http2]>=0.28.1,<0.29

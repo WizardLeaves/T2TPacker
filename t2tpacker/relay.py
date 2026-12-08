@@ -1,7 +1,8 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from http import HTTPStatus
 
 from websockets.asyncio.server import ServerConnection, serve
@@ -11,6 +12,7 @@ from websockets.protocol import State
 
 from .codecs import CodecRegistry, RegisteredCodec
 from .config import Config, Endpoint
+from .http_transport import listen_http
 from .packet import MAX_MESSAGE_SIZE, encode_message, packet_sizes
 
 
@@ -18,20 +20,63 @@ logger = logging.getLogger(__name__)
 ConnectionObserver = Callable[[bool, bool], None]
 
 
+@dataclass(frozen=True)
+class TerminalPeer:
+    address: object
+    send: Callable[[bytes], Awaitable[None]]
+    is_open: Callable[[], bool]
+
+
 class Relay:
     def __init__(self, codec: RegisteredCodec, observer: ConnectionObserver | None = None):
         self.codec = codec
         self.observer = observer
         self.collectors: set[ServerConnection] = set()
-        self.terminal: ServerConnection | None = None
+        self.http_requests = 0
+        self.terminal: TerminalPeer | None = None
         self.send_lock = asyncio.Lock()
 
     def notify_connections(self) -> None:
         if self.observer is not None:
-            self.observer(bool(self.collectors), self.terminal is not None)
+            self.observer(bool(self.collectors or self.http_requests), self.terminal_ready())
+
+    def terminal_ready(self) -> bool:
+        return self.terminal is not None and self.terminal.is_open()
+
+    def attach_terminal(
+        self, address: object, send: Callable[[bytes], Awaitable[None]], is_open: Callable[[], bool],
+    ) -> TerminalPeer | None:
+        if self.terminal is not None:
+            return None
+        terminal = TerminalPeer(address, send, is_open)
+        self.terminal = terminal
+        return terminal
+
+    def terminal_opened(self, terminal: TerminalPeer) -> None:
+        self.notify_connections()
+        logger.info("终端已连接 %s", terminal.address)
+
+    async def detach_terminal(self, terminal: TerminalPeer) -> None:
+        self.terminal = None
+        self.notify_connections()
+        logger.info("终端已断开 %s", terminal.address)
+        await asyncio.gather(*(
+            collector.close(code=1013, reason="terminal unavailable")
+            for collector in self.collectors
+        ))
+
+    @contextmanager
+    def collector_request(self):
+        self.http_requests += 1
+        self.notify_connections()
+        try:
+            yield
+        finally:
+            self.http_requests -= 1
+            self.notify_connections()
 
     def require_terminal(self, socket: ServerConnection, _: Request) -> Response | None:
-        if self.terminal is None or self.terminal.state is not State.OPEN:
+        if not self.terminal_ready():
             return socket.respond(HTTPStatus.SERVICE_UNAVAILABLE, "terminal unavailable\n")
         return None
 
@@ -41,14 +86,13 @@ class Relay:
         return None
 
     async def accept_terminal(self, socket: ServerConnection) -> None:
-        if self.terminal is not None:
+        terminal = self.attach_terminal(socket.remote_address, socket.send, lambda: socket.state is State.OPEN)
+        if terminal is None:
             logger.warning("已有终端连接，拒绝新连接 %s", socket.remote_address)
             await socket.close(code=1013, reason="terminal already connected")
             return
 
-        self.terminal = socket
-        self.notify_connections()
-        logger.info("终端已连接 %s", socket.remote_address)
+        self.terminal_opened(terminal)
         try:
             await socket.recv()
             logger.warning("终端 %s 发来数据，结束该连接", socket.remote_address)
@@ -58,16 +102,10 @@ class Relay:
         except ConnectionClosedOK:
             pass
         finally:
-            self.terminal = None
-            self.notify_connections()
-            logger.info("终端已断开 %s", socket.remote_address)
-            await asyncio.gather(*(
-                collector.close(code=1013, reason="terminal unavailable")
-                for collector in self.collectors
-            ))
+            await self.detach_terminal(terminal)
 
     async def accept_collector(self, socket: ServerConnection) -> None:
-        if self.terminal is None:
+        if not self.terminal_ready():
             await socket.close(code=1013, reason="terminal unavailable")
             return
 
@@ -76,9 +114,8 @@ class Relay:
         logger.info("采集端已连接 %s", socket.remote_address)
         try:
             async for message in socket:
-                async with self.send_lock:
-                    if await self.forward(socket, message):
-                        continue
+                if await self.forward(socket.remote_address, message):
+                    continue
 
                 await socket.close(code=1013, reason="terminal unavailable")
                 return
@@ -92,25 +129,23 @@ class Relay:
             self.notify_connections()
             logger.info("采集端已断开 %s", socket.remote_address)
 
-    async def forward(self, source: ServerConnection, message: str | bytes) -> bool:
-        terminal = self.terminal
-        if terminal is None:
-            logger.warning("终端不可用，结束采集端连接 %s", source.remote_address)
-            return False
+    async def forward(self, source: object, message: str | bytes) -> bool:
+        async with self.send_lock:
+            terminal = self.terminal
+            if terminal is None or not terminal.is_open():
+                logger.warning("终端不可用，未转发采集端 %s 的消息", source)
+                return False
 
-        if self.codec.compress_in_thread:
-            packet = await asyncio.to_thread(encode_message, message, self.codec)
-        else:
-            packet = encode_message(message, self.codec)
+            if self.codec.compress_in_thread:
+                packet = await asyncio.to_thread(encode_message, message, self.codec)
+            else:
+                packet = encode_message(message, self.codec)
 
-        try:
-            await terminal.send(packet)
-        except ConnectionClosed as exc:
-            logger.warning(
-                "转发失败 · 采集端 %s · 终端 %s · %s",
-                source.remote_address, terminal.remote_address, exc,
-            )
-            return False
+            try:
+                await terminal.send(packet)
+            except (ConnectionClosed, OSError) as exc:
+                logger.warning("转发失败 · 采集端 %s · 终端 %s · %s", source, terminal.address, exc)
+                return False
 
         raw_size, payload_size = packet_sizes(packet)
         logger.info(
@@ -147,16 +182,31 @@ async def listen(
 ):
     registry = registry if registry is not None else config.build_registry()
     relay = Relay(registry.by_name(config.algorithm), observer)
-    async with listen_endpoint(
-        "采集端", config.collector, relay.accept_collector, MAX_MESSAGE_SIZE, relay.require_terminal,
-    ) as collector, listen_endpoint(
-        "终端", config.terminal, relay.accept_terminal, 1024, relay.require_free_slot,
-    ) as terminal:
-        logger.info("压缩端监听采集端 %s", config.collector.url)
-        logger.info("压缩端监听终端 %s · 算法 %s", config.terminal.url, relay.codec.name)
+    shutdown = asyncio.Event()
+    websocket_servers = []
+    http_tasks = []
+    endpoints = (
+        ("采集端", config.collector, relay.accept_collector, MAX_MESSAGE_SIZE, relay.require_terminal),
+        ("终端", config.terminal, relay.accept_terminal, 1024, relay.require_free_slot),
+    )
+    async with AsyncExitStack() as stack:
+        for label, endpoint, handler, max_size, gate in endpoints:
+            if endpoint.protocol == "websocket":
+                server = await stack.enter_async_context(listen_endpoint(label, endpoint, handler, max_size, gate))
+                websocket_servers.append(server)
+            else:
+                context = listen_http(label, endpoint, relay, shutdown, collector=label == "采集端")
+                http_tasks.append(await stack.enter_async_context(context))
+
+        logger.info("压缩端监听采集端 %s · 协议 %s", config.collector.url, config.collector.protocol)
+        logger.info(
+            "压缩端监听终端 %s · 算法 %s · 协议 %s",
+            config.terminal.url, relay.codec.name, config.terminal.protocol,
+        )
         relay.notify_connections()
         try:
-            yield
+            yield tuple(http_tasks)
         finally:
-            collector.close()
-            terminal.close()
+            shutdown.set()
+            for server in websocket_servers:
+                server.close()
