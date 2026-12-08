@@ -5,12 +5,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import yaml
-from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from .config import Config, load_config, parse_config, read_host, save_config
-from .packet import Algorithm, MAX_PACKET_SIZE, decode_message
+from .codecs import CodecRegistry
+from .config import Config, load_config, parse_config, parse_yaml, read_host, save_config
 from .relay import listen
+from .terminal import ConnectionStatus, StatusLogHandler
 
 
 def ask_host(label: str, default: str) -> str:
@@ -24,111 +24,105 @@ def ask_host(label: str, default: str) -> str:
 
 def ask_addresses(config: Config) -> Config:
     while True:
-        answer = input(f"是否修改监听 IP（默认 {config.upstream.host}）？[y/N] ").strip().lower()
+        answer = input(f"是否修改监听 IP（默认 {config.collector.host}）？[y/N] ").strip().lower()
         if answer in ("", "n", "no"):
             return config
         if answer in ("y", "yes"):
             return replace(
                 config,
-                upstream=replace(config.upstream, host=ask_host("上游", config.upstream.host)),
-                downstream=replace(config.downstream, host=ask_host("下游", config.downstream.host)),
+                collector=replace(config.collector, host=ask_host("采集端", config.collector.host)),
+                terminal=replace(config.terminal, host=ask_host("终端", config.terminal.host)),
             )
         logging.warning("请输入 y 或 n。")
 
 
-def ask_algorithm(default: Algorithm) -> Algorithm:
-    choices = {"1": Algorithm.GZIP, "2": Algorithm.NONE}
-    print("压缩模式\n  1. gzip\n  2. none", flush=True)
+def ask_algorithm(default: str, registry: CodecRegistry) -> str:
+    choices = {str(number): name for number, name in enumerate(registry.names, start=1)}
+    print("压缩模式")
+    for number, name in choices.items():
+        print(f"  {number}. {name}")
     while True:
-        answer = input(f"请选择模式编号 [回车使用 {default.name.lower()}]：").strip()
+        answer = input(f"请选择模式编号 [回车使用 {default}]：").strip()
         if not answer:
             return default
         if answer in choices:
             return choices[answer]
-        logging.warning("请输入 1 或 2。")
+        logging.warning("请输入 %s。", " 或 ".join(choices))
 
 
-def interactive_config(path: Path) -> Config:
-    first_run = False
+def interactive_config(path: Path) -> tuple[Config, CodecRegistry]:
     try:
-        config = load_config(path)
+        source = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        first_run = True
+        source = None
         config = ask_addresses(parse_config({}))
+    else:
+        config = parse_yaml(source)
 
-    algorithm = ask_algorithm(config.algorithm)
-    if not first_run:
+    registry = config.build_registry()
+    algorithm = ask_algorithm(config.algorithm, registry)
+    if source is not None:
         # Apply the choice to the latest settings in case the YAML was edited at the prompt.
-        config = load_config(path)
+        latest = path.read_text(encoding="utf-8")
+        if latest != source:
+            config = parse_yaml(latest)
+            registry = config.build_registry()
+            registry.by_name(algorithm)
         if config.algorithm == algorithm:
-            return config
+            return config, registry
 
     config = replace(config, algorithm=algorithm)
     try:
-        save_config(path, config, create=first_run)
+        save_config(path, config, create=source is None)
     except OSError as exc:
         raise ValueError(f"无法保存配置 · {exc}") from exc
     logging.info("配置已保存 %s", path)
-    return config
+    return config, registry
 
 
-async def demo(config: Config) -> None:
-    samples = [
-        '采集设备 A · {"temperature":23.8,"state":"stable"}\n' * 64,
-        bytes(range(256)) * 8,
-    ]
-    async with asyncio.timeout(10):
-        async with connect(
-            config.downstream.connect_url, compression=None, max_size=MAX_PACKET_SIZE, proxy=None,
-        ) as receiver, connect(
-            config.upstream.connect_url, compression=None, proxy=None,
-        ) as sender:
-            for message in samples:
-                await sender.send(message)
-                packet = await receiver.recv()
-                restored = decode_message(packet)
-                if restored != message:
-                    raise ValueError("演示数据还原不一致")
+async def run(config: Config, registry: CodecRegistry, status: ConnectionStatus) -> None:
+    def show_waiting(collector: bool, terminal: bool) -> None:
+        connections = ((collector, "等待采集端连接中"), (terminal, "等待终端连接中"))
+        status.set_waiting(*(prompt for connected, prompt in connections if not connected))
 
-                if isinstance(restored, str):
-                    print(f"下游还原文本 · {restored.splitlines()[0]}", flush=True)
-                else:
-                    print(f"下游还原二进制 · 前 16 字节 {restored[:16].hex(' ')}", flush=True)
-
-    print("演示完成，2 条消息的类型和内容均一致。", flush=True)
-
-
-async def run(config: Config, command: str) -> None:
-    async with listen(config):
-        if command == "demo":
-            await demo(config)
-        else:
-            await asyncio.Future()
+    last_error = None
+    async with status.active():
+        status.message("按 Ctrl+C 退出")
+        while True:
+            try:
+                async with listen(config, registry, observer=show_waiting):
+                    await asyncio.Future()
+            except OSError as exc:
+                error = str(exc)
+                if error != last_error:
+                    logging.warning("%s", error)
+                    last_error = error
+                status.set_waiting("等待压缩端监听中")
+                await asyncio.sleep(1)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="T2TPacker 实时数据压缩中间件")
+    parser = argparse.ArgumentParser(description="T2TPacker 压缩端")
     parser.add_argument(
-        "command", nargs="?", default="serve", choices=("serve", "demo"),
-        help="启动服务（默认）或运行单次演示",
+        "command", nargs="?", default="serve", choices=("serve",), help="启动压缩端（默认）",
     )
     parser.add_argument("--config", type=Path, help="YAML 配置路径（默认 config.yaml）")
     parser.add_argument("--non-interactive", action="store_true", help="直接按已有 YAML 启动服务")
     args = parser.parse_args()
     path = args.config if args.config is not None else Path("config.yaml")
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    status = ConnectionStatus()
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[StatusLogHandler(status)],
+    )
     logging.getLogger("websockets").setLevel(logging.WARNING)
     try:
-        if args.command == "serve" and not args.non_interactive:
-            config = interactive_config(path)
+        if not args.non_interactive:
+            config, registry = interactive_config(path)
         else:
-            try:
-                config = load_config(path)
-            except FileNotFoundError:
-                if args.command != "demo" or args.config is not None:
-                    raise
-                config = parse_config({})
+            config = load_config(path)
+            registry = config.build_registry()
     except EOFError:
         parser.error("终端输入已结束。请在终端重试，或用 --non-interactive 读取已有 YAML。")
     except KeyboardInterrupt:
@@ -139,12 +133,9 @@ def main() -> int:
         parser.error(f"配置 {path} · {exc}")
 
     try:
-        asyncio.run(run(config, args.command))
+        asyncio.run(run(config, registry, status))
     except KeyboardInterrupt:
         return 130
-    except TimeoutError:
-        logging.error("终端演示超时")
-        return 1
     except (OSError, ValueError, WebSocketException) as exc:
         logging.error("运行失败 · %s", exc)
         return 1

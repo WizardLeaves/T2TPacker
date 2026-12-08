@@ -1,9 +1,9 @@
-upstream:
+collector:
   protocol: websocket
   host: 127.0.0.1
   port: 6767
 
-downstream:
+terminal:
   protocol: websocket
   host: 127.0.0.1
   port: 7676

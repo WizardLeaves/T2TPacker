@@ -1,0 +1,7 @@
+compression:
+  algorithm: example.zlib.v1
+  plugins:
+    example.zlib.v1:
+      factory: algorithm.example:create_codec
+      options:
+        level: 1

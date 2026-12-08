@@ -1,15 +1,37 @@
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
 from stat import S_IMODE
 from tempfile import NamedTemporaryFile
 
 import yaml
+from yaml.constructor import ConstructorError
 
-from .packet import Algorithm
+from .codecs import BUILTIN_NAMES, MAX_CODEC_NAME_SIZE, CodecRegistry, PluginConfig, valid_codec_name
 
 
 DEFAULT_HOST = "127.0.0.1"
+
+
+class ConfigLoader(yaml.SafeLoader):
+    def __init__(self, stream: str):
+        super().__init__(stream)
+        self.checked_mappings: set[yaml.MappingNode] = set()
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        # Check explicit keys before PyYAML applies overrides from merge keys.
+        if node not in self.checked_mappings:
+            self.checked_mappings.add(node)
+            keys = set()
+            for key, _ in node.value:
+                if key.tag == "tag:yaml.org,2002:str":
+                    if key.value in keys:
+                        raise ConstructorError(
+                            "while reading configuration", node.start_mark,
+                            f"重复的配置键 {key.value!r}", key.start_mark,
+                        )
+                    keys.add(key.value)
+        super().flatten_mapping(node)
 
 
 @dataclass(frozen=True)
@@ -34,10 +56,22 @@ class Endpoint:
 
 @dataclass(frozen=True)
 class Config:
-    upstream: Endpoint
-    downstream: Endpoint
-    algorithm: Algorithm
+    collector: Endpoint
+    terminal: Endpoint
+    algorithm: str
     gzip_level: int
+    plugins: dict[str, PluginConfig] = field(default_factory=dict)
+
+    def build_registry(self) -> CodecRegistry:
+        return CodecRegistry(self.gzip_level, self.plugins)
+
+    @property
+    def upstream(self) -> Endpoint:
+        return self.collector
+
+    @property
+    def downstream(self) -> Endpoint:
+        return self.terminal
 
 
 def read_mapping(value: object, name: str, keys: set[str]) -> dict:
@@ -70,43 +104,84 @@ def read_endpoint(value: object, name: str, default_port: int) -> Endpoint:
     return Endpoint(protocol, host, port)
 
 
+def read_role_endpoint(root: dict, name: str, legacy_name: str, default_port: int) -> Endpoint:
+    if name in root and legacy_name in root:
+        raise ValueError(f"{name} 和 {legacy_name} 指定了同一个端点，请使用 {name}")
+    return read_endpoint(root.get(name, root.get(legacy_name, {})), name, default_port)
+
+
 def load_config(path: Path) -> Config:
-    with path.open(encoding="utf-8") as file:
-        return parse_config(yaml.safe_load(file))
+    return parse_yaml(path.read_text(encoding="utf-8"))
+
+
+def parse_yaml(source: str) -> Config:
+    return parse_config(yaml.load(source, Loader=ConfigLoader))
+
+
+def read_plugins(values: object) -> dict[str, PluginConfig]:
+    if not isinstance(values, dict):
+        raise ValueError("compression.plugins must be a mapping")
+
+    plugins = {}
+    for name, value in values.items():
+        if not valid_codec_name(name):
+            raise ValueError(
+                f"无效的压缩插件名称 {name!r}，须以小写字母开头且最多 {MAX_CODEC_NAME_SIZE} 个 ASCII 字符"
+            )
+        if name in BUILTIN_NAMES:
+            raise ValueError(f"压缩算法名称重复 {name!r}")
+
+        prefix = f"compression.plugins.{name}"
+        plugin = read_mapping(value, prefix, {"factory", "options"})
+        factory = plugin.get("factory")
+        if not isinstance(factory, str) or not factory:
+            raise ValueError(f"{prefix}.factory must specify a module:attribute")
+        options = plugin.get("options", {})
+        if not isinstance(options, dict) or any(not isinstance(key, str) for key in options):
+            raise ValueError(f"{prefix}.options must be a mapping with string keys")
+        plugins[name] = PluginConfig(factory, options)
+
+    return plugins
 
 
 def parse_config(values: object) -> Config:
     root = read_mapping({} if values is None else values, "config", {
-        "upstream", "downstream", "compression",
+        "collector", "terminal", "upstream", "downstream", "compression",
     })
-    upstream = read_endpoint(root.get("upstream", {}), "upstream", 6767)
-    downstream = read_endpoint(root.get("downstream", {}), "downstream", 7676)
-    if upstream == downstream:
-        raise ValueError("upstream and downstream must use distinct listening addresses")
+    collector = read_role_endpoint(root, "collector", "upstream", 6767)
+    terminal = read_role_endpoint(root, "terminal", "downstream", 7676)
+    if collector == terminal:
+        raise ValueError("采集端和终端必须使用不同的监听地址")
 
     compression = read_mapping(root.get("compression", {}), "compression", {
-        "algorithm", "gzip_level",
+        "algorithm", "gzip_level", "plugins",
     })
+    plugins = read_plugins(compression.get("plugins", {}))
     name = compression.get("algorithm", "gzip")
-    if name not in ("gzip", "none"):
-        raise ValueError("compression.algorithm must be gzip or none")
+    if not isinstance(name, str) or (name not in BUILTIN_NAMES and name not in plugins):
+        raise ValueError(f"compression.algorithm 选中了未注册的压缩算法 {name!r}")
     level = compression.get("gzip_level", 1)
     if type(level) is not int or not 1 <= level <= 9:
         raise ValueError("compression.gzip_level must be an integer from 1 to 9")
 
-    return Config(upstream, downstream, Algorithm[name.upper()], level)
+    return Config(collector, terminal, name, level, plugins)
 
 
 def save_config(path: Path, config: Config, *, create: bool) -> None:
     target = path.resolve()
     values = {
-        "upstream": asdict(config.upstream),
-        "downstream": asdict(config.downstream),
+        "collector": asdict(config.collector),
+        "terminal": asdict(config.terminal),
         "compression": {
-            "algorithm": config.algorithm.name.lower(),
+            "algorithm": config.algorithm,
             "gzip_level": config.gzip_level,
         },
     }
+    if config.plugins:
+        values["compression"]["plugins"] = {
+            name: {"factory": plugin.factory, "options": plugin.options}
+            for name, plugin in config.plugins.items()
+        }
 
     file = NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=target.parent, delete=False,

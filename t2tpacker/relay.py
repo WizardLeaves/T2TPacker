@@ -2,86 +2,120 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from http import HTTPStatus
 
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError, ConnectionClosedOK
+from websockets.http11 import Request, Response
+from websockets.protocol import State
 
+from .codecs import CodecRegistry, RegisteredCodec
 from .config import Config, Endpoint
-from .packet import Algorithm, HEADER, MAX_MESSAGE_SIZE, encode_message
+from .packet import MAX_MESSAGE_SIZE, encode_message, packet_sizes
 
 
 logger = logging.getLogger(__name__)
+ConnectionObserver = Callable[[bool, bool], None]
 
 
 class Relay:
-    def __init__(self, config: Config):
-        self.config = config
-        self.downstream: ServerConnection | None = None
+    def __init__(self, codec: RegisteredCodec, observer: ConnectionObserver | None = None):
+        self.codec = codec
+        self.observer = observer
+        self.collectors: set[ServerConnection] = set()
+        self.terminal: ServerConnection | None = None
         self.send_lock = asyncio.Lock()
 
-    async def accept_downstream(self, socket: ServerConnection) -> None:
-        if self.downstream is not None:
-            logger.warning("已有下游连接，拒绝新连接 %s", socket.remote_address)
-            await socket.close(code=1013, reason="downstream already connected")
+    def notify_connections(self) -> None:
+        if self.observer is not None:
+            self.observer(bool(self.collectors), self.terminal is not None)
+
+    def require_terminal(self, socket: ServerConnection, _: Request) -> Response | None:
+        if self.terminal is None or self.terminal.state is not State.OPEN:
+            return socket.respond(HTTPStatus.SERVICE_UNAVAILABLE, "terminal unavailable\n")
+        return None
+
+    def require_free_slot(self, socket: ServerConnection, _: Request) -> Response | None:
+        if self.terminal is not None:
+            return socket.respond(HTTPStatus.SERVICE_UNAVAILABLE, "terminal already connected\n")
+        return None
+
+    async def accept_terminal(self, socket: ServerConnection) -> None:
+        if self.terminal is not None:
+            logger.warning("已有终端连接，拒绝新连接 %s", socket.remote_address)
+            await socket.close(code=1013, reason="terminal already connected")
             return
 
-        self.downstream = socket
-        logger.info("下游已连接 %s", socket.remote_address)
+        self.terminal = socket
+        self.notify_connections()
+        logger.info("终端已连接 %s", socket.remote_address)
         try:
             await socket.recv()
-            logger.warning("下游 %s 发来数据，结束该连接", socket.remote_address)
-            await socket.close(code=1008, reason="downstream is receive-only")
+            logger.warning("终端 %s 发来数据，结束该连接", socket.remote_address)
+            await socket.close(code=1008, reason="terminal is receive-only")
         except ConnectionClosedError as exc:
-            logger.warning("下游连接异常 %s · %s", socket.remote_address, exc)
+            logger.warning("终端连接异常 %s · %s", socket.remote_address, exc)
         except ConnectionClosedOK:
             pass
         finally:
-            self.downstream = None
-            logger.info("下游已断开 %s", socket.remote_address)
+            self.terminal = None
+            self.notify_connections()
+            logger.info("终端已断开 %s", socket.remote_address)
+            await asyncio.gather(*(
+                collector.close(code=1013, reason="terminal unavailable")
+                for collector in self.collectors
+            ))
 
-    async def accept_upstream(self, socket: ServerConnection) -> None:
+    async def accept_collector(self, socket: ServerConnection) -> None:
+        if self.terminal is None:
+            await socket.close(code=1013, reason="terminal unavailable")
+            return
+
+        self.collectors.add(socket)
+        self.notify_connections()
+        logger.info("采集端已连接 %s", socket.remote_address)
         try:
             async for message in socket:
                 async with self.send_lock:
                     if await self.forward(socket, message):
                         continue
 
-                await socket.close(code=1013, reason="downstream unavailable")
+                await socket.close(code=1013, reason="terminal unavailable")
                 return
         except ConnectionClosedError as exc:
-            logger.warning("上游连接异常 %s · %s", socket.remote_address, exc)
+            logger.warning("采集端连接异常 %s · %s", socket.remote_address, exc)
         except Exception:
-            logger.exception("处理上游 %s 的消息失败", socket.remote_address)
+            logger.exception("处理采集端 %s 的消息失败", socket.remote_address)
             await socket.close(code=1011, reason="message processing failed")
+        finally:
+            self.collectors.remove(socket)
+            self.notify_connections()
+            logger.info("采集端已断开 %s", socket.remote_address)
 
     async def forward(self, source: ServerConnection, message: str | bytes) -> bool:
-        downstream = self.downstream
-        if downstream is None:
-            logger.warning("下游不可用，结束上游连接 %s", source.remote_address)
+        terminal = self.terminal
+        if terminal is None:
+            logger.warning("终端不可用，结束采集端连接 %s", source.remote_address)
             return False
 
-        config = self.config
-        if config.algorithm is Algorithm.GZIP:
-            packet = await asyncio.to_thread(
-                encode_message, message, config.algorithm, config.gzip_level
-            )
+        if self.codec.compress_in_thread:
+            packet = await asyncio.to_thread(encode_message, message, self.codec)
         else:
-            packet = encode_message(message, config.algorithm, config.gzip_level)
+            packet = encode_message(message, self.codec)
 
         try:
-            await downstream.send(packet)
+            await terminal.send(packet)
         except ConnectionClosed as exc:
             logger.warning(
-                "转发失败 · 上游 %s · 下游 %s · %s",
-                source.remote_address, downstream.remote_address, exc,
+                "转发失败 · 采集端 %s · 终端 %s · %s",
+                source.remote_address, terminal.remote_address, exc,
             )
             return False
 
-        raw_size = HEADER.unpack_from(packet)[-1]
+        raw_size, payload_size = packet_sizes(packet)
         logger.info(
-            "转发 %s · 原始 %d B · 载荷 %d B · 下游消息 %d B",
-            config.algorithm.name.lower(), raw_size,
-            len(packet) - HEADER.size, len(packet),
+            "转发 %s · 原始 %d B · 载荷 %d B · 终端消息 %d B",
+            self.codec.name, raw_size, payload_size, len(packet),
         )
         return True
 
@@ -89,11 +123,12 @@ class Relay:
 @asynccontextmanager
 async def listen_endpoint(
     label: str, endpoint: Endpoint, handler: Callable[[ServerConnection], Awaitable[None]],
-    max_size: int,
+    max_size: int, process_request: Callable[[ServerConnection, Request], Response | None],
 ):
     try:
         server = await serve(
             handler, endpoint.host, endpoint.port, compression=None, max_size=max_size, max_queue=4,
+            process_request=process_request, open_timeout=3, close_timeout=2,
         )
     except OSError as exc:
         raise OSError(f"{label}监听 {endpoint.url} 失败 · {exc}") from exc
@@ -106,17 +141,22 @@ async def listen_endpoint(
 
 
 @asynccontextmanager
-async def listen(config: Config):
-    relay = Relay(config)
+async def listen(
+    config: Config, registry: CodecRegistry | None = None, *,
+    observer: ConnectionObserver | None = None,
+):
+    registry = registry if registry is not None else config.build_registry()
+    relay = Relay(registry.by_name(config.algorithm), observer)
     async with listen_endpoint(
-        "上游", config.upstream, relay.accept_upstream, MAX_MESSAGE_SIZE,
-    ) as upstream, listen_endpoint(
-        "下游", config.downstream, relay.accept_downstream, 1024,
-    ) as downstream:
-        logger.info("上游监听 %s", config.upstream.url)
-        logger.info("下游监听 %s · 算法 %s", config.downstream.url, config.algorithm.name.lower())
+        "采集端", config.collector, relay.accept_collector, MAX_MESSAGE_SIZE, relay.require_terminal,
+    ) as collector, listen_endpoint(
+        "终端", config.terminal, relay.accept_terminal, 1024, relay.require_free_slot,
+    ) as terminal:
+        logger.info("压缩端监听采集端 %s", config.collector.url)
+        logger.info("压缩端监听终端 %s · 算法 %s", config.terminal.url, relay.codec.name)
+        relay.notify_connections()
         try:
             yield
         finally:
-            upstream.close()
-            downstream.close()
+            collector.close()
+            terminal.close()
