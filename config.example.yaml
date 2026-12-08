@@ -1,0 +1,13 @@
+upstream:
+  protocol: websocket
+  host: 127.0.0.1
+  port: 6767
+
+downstream:
+  protocol: websocket
+  host: 127.0.0.1
+  port: 7676
+
+compression:
+  algorithm: gzip  # gzip 或 none
+  gzip_level: 1   # 1–9，仅 gzip 模式使用
