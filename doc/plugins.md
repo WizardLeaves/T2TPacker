@@ -20,7 +20,7 @@ def decompress(self, data: bytes, *, max_output_size: int) -> bytes: ...
 
 ## 登记和演示
 
-可以参照 `algorithm/example.py` 编写自己的插件。示例使用标准库 zlib，包含选项校验、独立记录的编解码和解压长度检查。在 YAML 的 `compression` 下登记工厂函数，再用 `algorithm` 设定默认模式。启动菜单会显示已登记的插件选项。[示例脚本](../algorithm/example.py)
+可以参照 `algorithm/example.py` 编写自己的插件。示例使用标准库 zlib，包含选项校验、独立记录的编解码和解压长度检查。在 `algorithms.yaml` 的 `compression` 下登记工厂函数，再用 `algorithm` 设定默认模式。启动菜单会显示已登记的插件选项。[示例脚本](../algorithm/example.py)
 
 ```yaml
 compression:
@@ -32,15 +32,15 @@ compression:
         level: 1
 ```
 
-从项目根目录运行 `.venv/bin/python -m algorithm.example` 可以检查算法的压缩与还原。要验证 WebSocket 转发，在三个命令行窗口分别运行以下命令，让压缩端、终端和采集端使用同一份 YAML。[示例配置](../algorithm/example.yaml)
+从项目根目录运行 `.venv/bin/python -m algorithm.example` 可以检查算法的压缩与还原。算法模板已注册 zlib。将模板复制为与 `config.yaml` 同目录的 `algorithms.yaml`，将 `compression.algorithm` 改为 `example.zlib.v1`。随后在三个命令行窗口分别运行以下命令。压缩端和终端会自动读取 `algorithms.yaml`，终端按包头中标记的算法解压。[算法配置模板](../algorithms.example.yaml)
 
 ```bash
-.venv/bin/python -m t2tpacker serve --non-interactive --config algorithm/example.yaml
-.venv/bin/python -m demo.terminal --config algorithm/example.yaml
-.venv/bin/python -m demo.collector --config algorithm/example.yaml --count 3
+.venv/bin/python -m t2tpacker serve --non-interactive --config config.yaml
+.venv/bin/python -m demo.terminal --config config.yaml
+.venv/bin/python -m demo.collector --config config.yaml --count 3
 ```
 
-实际部署时，将示例的 `compression` 内容合并到本地配置，保留已有的监听设置。此前复制过示例配置的开发者，可将旧的 `examples.zlib_codec:create_codec` 更新为 `algorithm.example:create_codec`。[三端演示与 Windows 命令](usage.md#三端演示)
+已有 `algorithms.yaml` 时，可将模板中的 zlib 条目合入 `compression.plugins`。部署使用其他文件名时，压缩端和终端都可用 `--algorithms` 指定路径。此前复制过示例配置的开发者，可将旧的 `examples.zlib_codec:create_codec` 更新为 `algorithm.example:create_codec`。[三端演示与 Windows 命令](usage.md#三端演示)
 
 ## 终端解码
 
@@ -52,7 +52,7 @@ from pathlib import Path
 from t2tpacker.config import load_config
 from t2tpacker.packet import decode_message
 
-registry = load_config(Path("algorithm/example.yaml")).build_registry()
+registry = load_config(Path("config.yaml")).build_registry()
 
 
 def handle_packet(packet: bytes) -> str | bytes:

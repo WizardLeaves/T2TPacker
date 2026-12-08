@@ -1,0 +1,9 @@
+# 复制为 algorithms.yaml 后修改。
+compression:
+  algorithm: gzip  # gzip、none 或此处登记的插件名
+  gzip_level: 1   # 1–9，仅 gzip 模式使用
+  plugins:
+    example.zlib.v1:
+      factory: algorithm.example:create_codec
+      options:
+        level: 1

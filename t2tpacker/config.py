@@ -11,6 +11,8 @@ from .codecs import BUILTIN_NAMES, MAX_CODEC_NAME_SIZE, CodecRegistry, PluginCon
 
 
 DEFAULT_HOST = "127.0.0.1"
+DEFAULT_CONFIG_PATH = Path("config.yaml")
+DEFAULT_ALGORITHMS_FILENAME = "algorithms.yaml"
 SUPPORTED_PROTOCOLS = ("websocket", "http", "http2")
 
 
@@ -65,15 +67,9 @@ class Endpoint:
 
 
 @dataclass(frozen=True)
-class Config:
+class Connections:
     collector: Endpoint
     terminal: Endpoint
-    algorithm: str
-    gzip_level: int
-    plugins: dict[str, PluginConfig] = field(default_factory=dict)
-
-    def build_registry(self) -> CodecRegistry:
-        return CodecRegistry(self.gzip_level, self.plugins)
 
     @property
     def upstream(self) -> Endpoint:
@@ -82,6 +78,16 @@ class Config:
     @property
     def downstream(self) -> Endpoint:
         return self.terminal
+
+
+@dataclass(frozen=True)
+class Config(Connections):
+    algorithm: str
+    gzip_level: int
+    plugins: dict[str, PluginConfig] = field(default_factory=dict)
+
+    def build_registry(self) -> CodecRegistry:
+        return CodecRegistry(self.gzip_level, self.plugins)
 
 
 def read_mapping(value: object, name: str, keys: set[str]) -> dict:
@@ -120,8 +126,56 @@ def read_role_endpoint(root: dict, name: str, legacy_name: str, default_port: in
     return read_endpoint(root.get(name, root.get(legacy_name, {})), name, default_port)
 
 
-def load_config(path: Path) -> Config:
-    return parse_yaml(path.read_text(encoding="utf-8"))
+def default_algorithms_path(config_path: Path) -> Path:
+    return config_path.with_name(DEFAULT_ALGORITHMS_FILENAME)
+
+
+def read_yaml_file(path: Path, *, missing_ok: bool = False) -> object:
+    try:
+        source = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} · YAML 文件必须使用 UTF-8 编码") from exc
+    try:
+        values = yaml.load(source, Loader=ConfigLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path} · YAML 解析失败 · {exc}") from exc
+    return {} if values is None else values
+
+
+def load_connections(path: Path, *, missing_ok: bool = False) -> Connections:
+    values = read_yaml_file(path, missing_ok=missing_ok)
+    try:
+        return read_connections(read_config_root(values))
+    except ValueError as exc:
+        raise ValueError(f"{path} · {exc}") from exc
+
+
+def load_config(
+    path: Path, algorithms_path: Path | None = None, *, missing_ok: bool = False,
+) -> Config:
+    values = read_yaml_file(path, missing_ok=missing_ok)
+    try:
+        root = read_config_root(values)
+        connections = read_connections(root)
+    except ValueError as exc:
+        raise ValueError(f"{path} · {exc}") from exc
+
+    algorithm_file = algorithms_path if algorithms_path is not None else default_algorithms_path(path)
+    if algorithm_file.resolve() == path.resolve():
+        raise ValueError("连接配置与算法配置必须使用不同的文件")
+    algorithms = read_yaml_file(algorithm_file, missing_ok=algorithms_path is None)
+    if algorithms is None:
+        algorithm_file = path
+    try:
+        if algorithms is not None:
+            root = read_mapping(algorithms, "algorithms", {"compression"})
+        return read_compression(connections, root.get("compression", {}))
+    except ValueError as exc:
+        raise ValueError(f"{algorithm_file} · {exc}") from exc
 
 
 def parse_yaml(source: str) -> Config:
@@ -154,18 +208,22 @@ def read_plugins(values: object) -> dict[str, PluginConfig]:
     return plugins
 
 
-def parse_config(values: object) -> Config:
-    root = read_mapping({} if values is None else values, "config", {
+def read_config_root(values: object) -> dict:
+    return read_mapping({} if values is None else values, "config", {
         "collector", "terminal", "upstream", "downstream", "compression",
     })
+
+
+def read_connections(root: dict) -> Connections:
     collector = read_role_endpoint(root, "collector", "upstream", 6767)
     terminal = read_role_endpoint(root, "terminal", "downstream", 7676)
     if collector.bind == terminal.bind:
         raise ValueError("采集端和终端必须使用不同的监听地址")
+    return Connections(collector, terminal)
 
-    compression = read_mapping(root.get("compression", {}), "compression", {
-        "algorithm", "gzip_level", "plugins",
-    })
+
+def read_compression(connections: Connections, values: object) -> Config:
+    compression = read_mapping(values, "compression", {"algorithm", "gzip_level", "plugins"})
     plugins = read_plugins(compression.get("plugins", {}))
     name = compression.get("algorithm", "gzip")
     if not isinstance(name, str) or (name not in BUILTIN_NAMES and name not in plugins):
@@ -174,25 +232,34 @@ def parse_config(values: object) -> Config:
     if type(level) is not int or not 1 <= level <= 9:
         raise ValueError("compression.gzip_level must be an integer from 1 to 9")
 
-    return Config(collector, terminal, name, level, plugins)
+    return Config(connections.collector, connections.terminal, name, level, plugins)
 
 
-def save_config(path: Path, config: Config, *, create: bool) -> None:
-    target = path.resolve()
+def parse_config(values: object) -> Config:
+    root = read_config_root(values)
+    return read_compression(read_connections(root), root.get("compression", {}))
+
+
+def save_config(path: Path, config: Connections, *, create: bool) -> None:
     values = {
         "collector": asdict(config.collector),
         "terminal": asdict(config.terminal),
-        "compression": {
-            "algorithm": config.algorithm,
-            "gzip_level": config.gzip_level,
-        },
     }
+    write_yaml_file(path, values, create=create)
+
+
+def save_algorithms(path: Path, config: Config, *, create: bool) -> None:
+    compression: dict[str, object] = {"algorithm": config.algorithm, "gzip_level": config.gzip_level}
     if config.plugins:
-        values["compression"]["plugins"] = {
+        compression["plugins"] = {
             name: {"factory": plugin.factory, "options": plugin.options}
             for name, plugin in config.plugins.items()
         }
+    write_yaml_file(path, {"compression": compression}, create=create)
 
+
+def write_yaml_file(path: Path, values: dict, *, create: bool) -> None:
+    target = path.resolve()
     file = NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=target.parent, delete=False,
     )

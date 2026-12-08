@@ -49,7 +49,8 @@ async def receive_batches(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="T2TPacker 终端（接收、复原并统计数据）")
-    parser.add_argument("--config", type=Path, help="YAML 配置路径（默认 config.yaml）")
+    parser.add_argument("--config", type=Path, help="连接配置路径（默认 config.yaml）")
+    parser.add_argument("--algorithms", type=Path, help="算法配置路径（默认读取连接配置同目录的 algorithms.yaml）")
     parser.add_argument(
         "--show-data", action=argparse.BooleanOptionalAction, default=False,
         help="显示复原后的数据（文本原样输出，二进制用十六进制，默认关闭）",
@@ -57,7 +58,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        config = load_demo_config(args.config)
+        config = load_demo_config(args.config, args.algorithms)
         registry = config.build_registry()
         asyncio.run(receive_batches(
             config.terminal.connect_url, registry, args.show_data, protocol=config.terminal.protocol,

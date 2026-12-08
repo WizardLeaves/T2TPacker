@@ -4,11 +4,19 @@ import logging
 from dataclasses import replace
 from pathlib import Path
 
-import yaml
 from websockets.exceptions import WebSocketException
 
 from .codecs import CodecRegistry
-from .config import Config, load_config, parse_config, parse_yaml, read_host, save_config
+from .config import (
+    DEFAULT_CONFIG_PATH,
+    Config,
+    Connections,
+    default_algorithms_path,
+    load_config,
+    read_host,
+    save_algorithms,
+    save_config,
+)
 from .relay import listen
 from .terminal import ConnectionStatus, StatusLogHandler
 
@@ -22,7 +30,7 @@ def ask_host(label: str, default: str) -> str:
             logging.warning("%s，请重新输入。", exc)
 
 
-def ask_addresses(config: Config) -> Config:
+def ask_addresses(config: Connections) -> Connections:
     while True:
         answer = input(f"是否修改监听 IP（默认 {config.collector.host}）？[y/N] ").strip().lower()
         if answer in ("", "n", "no"):
@@ -50,33 +58,30 @@ def ask_algorithm(default: str, registry: CodecRegistry) -> str:
         logging.warning("请输入 %s。", " 或 ".join(choices))
 
 
-def interactive_config(path: Path) -> tuple[Config, CodecRegistry]:
-    try:
-        source = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        source = None
-        config = ask_addresses(parse_config({}))
-    else:
-        config = parse_yaml(source)
-
+def interactive_config(path: Path, algorithms_path: Path | None = None) -> tuple[Config, CodecRegistry]:
+    first_start = not path.exists()
+    config = load_config(path, algorithms_path, missing_ok=first_start)
+    addresses = ask_addresses(Connections(config.collector, config.terminal)) if first_start else config
     registry = config.build_registry()
     algorithm = ask_algorithm(config.algorithm, registry)
-    if source is not None:
-        # Apply the choice to the latest settings in case the YAML was edited at the prompt.
-        latest = path.read_text(encoding="utf-8")
-        if latest != source:
-            config = parse_yaml(latest)
-            registry = config.build_registry()
-            registry.by_name(algorithm)
-        if config.algorithm == algorithm:
-            return config, registry
 
-    config = replace(config, algorithm=algorithm)
-    try:
-        save_config(path, config, create=source is None)
-    except OSError as exc:
-        raise ValueError(f"无法保存配置 · {exc}") from exc
-    logging.info("配置已保存 %s", path)
+    # Re-read both files in case they changed while the menu was open.
+    create_connections = first_start and not path.exists()
+    default_algorithms = default_algorithms_path(path)
+    create_algorithms = algorithms_path is None and not default_algorithms.exists()
+    latest = load_config(path, algorithms_path, missing_ok=create_connections)
+    if latest != config:
+        registry = latest.build_registry()
+        registry.by_name(algorithm)
+
+    config = replace(latest, algorithm=algorithm)
+    if create_connections:
+        save_config(path, addresses, create=True)
+        logging.info("连接配置已保存 %s", path)
+        config = replace(config, collector=addresses.collector, terminal=addresses.terminal)
+    if algorithms_path is None and (create_algorithms or algorithm != latest.algorithm):
+        save_algorithms(default_algorithms, config, create=create_algorithms)
+        logging.info("算法配置已保存 %s", default_algorithms)
     return config, registry
 
 
@@ -111,10 +116,10 @@ def main() -> int:
     parser.add_argument(
         "command", nargs="?", default="serve", choices=("serve",), help="启动压缩端（默认）",
     )
-    parser.add_argument("--config", type=Path, help="YAML 配置路径（默认 config.yaml）")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="连接配置路径（默认 config.yaml）")
+    parser.add_argument("--algorithms", type=Path, help="只读算法配置路径（默认读取连接配置同目录的 algorithms.yaml）")
     parser.add_argument("--non-interactive", action="store_true", help="直接按已有 YAML 启动服务")
     args = parser.parse_args()
-    path = args.config if args.config is not None else Path("config.yaml")
 
     status = ConnectionStatus()
     logging.basicConfig(
@@ -124,18 +129,16 @@ def main() -> int:
     logging.getLogger("websockets").setLevel(logging.WARNING)
     try:
         if not args.non_interactive:
-            config, registry = interactive_config(path)
+            config, registry = interactive_config(args.config, args.algorithms)
         else:
-            config = load_config(path)
+            config = load_config(args.config, args.algorithms)
             registry = config.build_registry()
     except EOFError:
         parser.error("终端输入已结束。请在终端重试，或用 --non-interactive 读取已有 YAML。")
     except KeyboardInterrupt:
         return 130
-    except yaml.YAMLError as exc:
-        parser.error(f"YAML 解析失败 {path} · {exc}")
     except (OSError, ValueError) as exc:
-        parser.error(f"配置 {path} · {exc}")
+        parser.error(f"配置错误 · {exc}")
 
     try:
         asyncio.run(run(config, registry, status))

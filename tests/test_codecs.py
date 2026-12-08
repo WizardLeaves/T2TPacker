@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 import yaml
 
+from t2tpacker.__main__ import interactive_config
 from t2tpacker.codecs import CodecRegistry
-from t2tpacker.config import load_config, parse_yaml, save_config
+from t2tpacker.config import load_config, load_connections, parse_yaml, save_algorithms, save_config
 from t2tpacker.packet import (
     BINARY,
     HEADER,
@@ -24,13 +25,14 @@ from t2tpacker.packet import (
 )
 
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "algorithm" / "example.yaml"
+PROJECT = Path(__file__).resolve().parents[1]
+ALGORITHMS_TEMPLATE = PROJECT / "algorithms.example.yaml"
 PLUGIN_NAME = "example.zlib.v1"
 
 
 class PacketTests(unittest.TestCase):
     def setUp(self):
-        self.registry = load_config(EXAMPLE).build_registry()
+        self.registry = load_config(PROJECT / "config.example.yaml", ALGORITHMS_TEMPLATE).build_registry()
         self.plugin = self.registry.by_name(PLUGIN_NAME)
 
     def test_builtins_keep_v1_wire_format(self):
@@ -120,16 +122,83 @@ compression:
         with self.assertRaisesRegex(ValueError, "collector 和 upstream"):
             parse_yaml("collector: {}\nupstream: {}\n")
 
-    def test_save_selection_preserves_plugin_settings(self):
-        config = replace(load_config(EXAMPLE), algorithm="none", gzip_level=5)
+    def test_shared_algorithms_file_selects_wire_codec_and_preserves_hooks(self):
+        config = replace(load_config(PROJECT / "config.example.yaml", ALGORITHMS_TEMPLATE), gzip_level=5)
+        self.assertEqual(config.algorithm, "gzip")
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "config.yaml"
+            algorithms = path.with_name("algorithms.yaml")
             save_config(path, config, create=True)
-            self.assertEqual(load_config(path), config)
-            self.assertEqual(set(yaml.safe_load(path.read_text())), {"collector", "terminal", "compression"})
-            config = replace(config, algorithm=PLUGIN_NAME)
-            save_config(path, config, create=False)
-            self.assertEqual(load_config(path), config)
+            save_algorithms(algorithms, config, create=True)
+            original = path.read_bytes()
+            self.assertEqual(set(yaml.safe_load(original)), {"collector", "terminal"})
+            initial = load_config(path)
+            self.assertEqual(initial, config)
+            terminal_registry = initial.build_registry()
+            source = "采集数据".encode()
+            gzip_packet = encode_message(source, initial.build_registry().by_name(initial.algorithm))
+            self.assertEqual(HEADER.unpack_from(gzip_packet)[:3], (MAGIC, VERSION, Algorithm.GZIP))
+            self.assertEqual(decode_message(gzip_packet, registry=terminal_registry), source)
+
+            with patch("t2tpacker.__main__.ask_algorithm", return_value=PLUGIN_NAME):
+                selected, _ = interactive_config(path)
+            self.assertEqual(selected, replace(config, algorithm=PLUGIN_NAME))
+            saved = load_config(path)
+            self.assertEqual(saved, selected)
+            self.assertEqual(path.read_bytes(), original)
+
+            zlib_packet = encode_message(source, saved.build_registry().by_name(saved.algorithm))
+            plugin_name = PLUGIN_NAME.encode("ascii")
+            self.assertEqual(HEADER.unpack_from(zlib_packet)[:3], (MAGIC, NAMED_VERSION, len(plugin_name)))
+            self.assertEqual(zlib_packet[HEADER.size:HEADER.size + len(plugin_name)], plugin_name)
+            self.assertEqual(decode_message(zlib_packet, registry=terminal_registry), source)
+
+    def test_external_file_takes_precedence_over_legacy_config(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "network.yaml"
+            path.write_text("collector: {port: 6780}\ncompression: {algorithm: none}\n", encoding="utf-8")
+            self.assertEqual(load_config(path).algorithm, "none")
+
+            algorithms = path.with_name("algorithms.yaml")
+            algorithms.write_text("compression: {algorithm: gzip, gzip_level: 7}\n", encoding="utf-8")
+            config = load_config(path)
+            self.assertEqual((config.collector.port, config.algorithm, config.gzip_level), (6780, "gzip", 7))
+            explicit = load_config(path, ALGORITHMS_TEMPLATE)
+            self.assertEqual((explicit.algorithm, explicit.gzip_level), ("gzip", 1))
+            self.assertIn(PLUGIN_NAME, explicit.plugins)
+            with self.assertRaises(FileNotFoundError):
+                load_config(path, path.with_name("missing-algorithms.yaml"))
+
+            algorithms.write_text("compression: {algorithm: [}\n", encoding="utf-8")
+            self.assertEqual(load_connections(path).collector.port, 6780)
+            with self.assertRaisesRegex(ValueError, "algorithms.yaml.*YAML 解析失败"):
+                load_config(path)
+
+    def test_first_start_creates_separate_yaml_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.yaml"
+            with patch("builtins.input", side_effect=("y", "127.0.0.2", "", "2")), patch("builtins.print"):
+                config, _ = interactive_config(path)
+
+            self.assertEqual(config, load_config(path))
+            self.assertEqual(config.collector.host, "127.0.0.2")
+            self.assertEqual(config.algorithm, "none")
+            self.assertEqual(set(yaml.safe_load(path.read_bytes())), {"collector", "terminal"})
+            self.assertEqual(set(yaml.safe_load(path.with_name("algorithms.yaml").read_bytes())), {"compression"})
+
+    def test_explicit_algorithms_file_stays_read_only_in_interactive_mode(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.yaml"
+            path.write_text("{}\n", encoding="utf-8")
+            profile = path.with_name("preset.yaml")
+            original = ALGORITHMS_TEMPLATE.read_bytes()
+            profile.write_bytes(original)
+
+            with patch("t2tpacker.__main__.ask_algorithm", return_value="none"):
+                selected, _ = interactive_config(path, profile)
+            self.assertEqual(selected.algorithm, "none")
+            self.assertEqual(profile.read_bytes(), original)
+            self.assertFalse(path.with_name("algorithms.yaml").exists())
 
     def test_duplicate_names_and_unknown_selection(self):
         with self.assertRaisesRegex(ValueError, "名称重复.*gzip"):

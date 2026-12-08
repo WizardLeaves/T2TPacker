@@ -1,17 +1,11 @@
 from pathlib import Path
 
-import yaml
-
-from t2tpacker.config import Config, load_config, parse_config
+from t2tpacker.config import DEFAULT_CONFIG_PATH, Config, Connections, load_config, load_connections
 
 
-def load_demo_config(path: Path | None) -> Config:
-    filename = path if path is not None else Path("config.yaml")
-    try:
-        return load_config(filename)
-    except FileNotFoundError:
-        if path is None:
-            return parse_config({})
-        raise
-    except (ValueError, yaml.YAMLError) as exc:
-        raise ValueError(f"配置 {filename} · {exc}") from exc
+def load_demo_connections(path: Path | None) -> Connections:
+    return load_connections(path or DEFAULT_CONFIG_PATH, missing_ok=path is None)
+
+
+def load_demo_config(path: Path | None, algorithms_path: Path | None = None) -> Config:
+    return load_config(path or DEFAULT_CONFIG_PATH, algorithms_path, missing_ok=path is None)

@@ -9,9 +9,13 @@
 .venv/bin/python -m t2tpacker serve --config local.yaml
 ```
 
-所选 YAML 不存在时，压缩端会询问是否修改监听 IP。直接回车时，采集端和终端都连接 `127.0.0.1`。选择修改时可分别输入两个监听端点的 IPv4 或 IPv6 地址。每次启动都会询问压缩模式，输入 `1` 选择 `gzip`，输入 `2` 选择 `none`，直接回车沿用当前配置。YAML 中已登记的算法按名称排在这两个选项之后。确认后，首次启动会创建 YAML，之后会在模式变更时写回文件。写回保留配置值，YAML 注释和排版可能变化。
+连接配置不存在时，压缩端会询问是否修改监听 IP。直接回车时，采集端和终端都连接 `127.0.0.1`。选择修改时可分别输入两个监听端点的 IPv4 或 IPv6 地址。每次交互式启动都会询问压缩模式，输入 `1` 选择 `gzip`，输入 `2` 选择 `none`，直接回车沿用当前配置。已登记的插件按名称排在这两个选项之后。
 
-默认配置文件是当前目录的 `config.yaml`。也可以从仓库的 [config.example.yaml](../config.example.yaml) 复制一份再修改。直接编辑 YAML 后，下次启动读取新设置。
+默认连接配置是当前目录的 `config.yaml`，可以从 [config.example.yaml](../config.example.yaml) 复制。压缩端和终端默认读取连接配置同目录的 `algorithms.yaml`，可以从 [algorithms.example.yaml](../algorithms.example.yaml) 复制。也可以传入 `--algorithms 路径` 指定另一个文件。交互式首次启动会创建缺少的连接配置。默认算法文件会在首次保存或切换模式时写入，保留配置值，注释和排版可能变化。显式传入 `--algorithms` 时，选择的模式只在本次运行生效。手动修改配置后，重启相应进程即可读取。
+
+旧版 `config.yaml` 中的 `compression` 在没有外部算法文件时仍可读取。采用分离配置时，将整个 `compression` 段移到同目录的 `algorithms.yaml`。如果两个文件都含有算法设置，以外部算法文件为准。
+
+算法模板已登记 `example.zlib.v1`。可将 `compression.algorithm` 设为这个名称来发送 zlib 压缩的数据，终端会按包头的算法标记解压。[插件演示](plugins.md#登记和演示)
 
 ```bash
 .venv/bin/python -m t2tpacker serve --non-interactive --config config.yaml
@@ -19,14 +23,14 @@
 
 `serve --non-interactive` 读取已有 YAML 后直接监听，适合脚本运行。端口被占用或监听地址暂不可用时，压缩端会报告原因并每秒重试。连接关闭后，压缩端继续监听并显示正在等待的端点。配置文件无法读写或内容有误时，需要修正配置再启动。
 
-| 字段 | 默认值 | 说明 |
-| --- | --- | --- |
-| `collector.protocol` / `terminal.protocol` | `websocket` | 两端可分别选择 `websocket`（`ws://`）、`http`（HTTP/1.1）或 `http2`（明文 HTTP/2，h2c）。 |
-| `collector.host` / `terminal.host` | `127.0.0.1` | 绑定的 IPv4 或 IPv6 地址。跨主机接入时，配置压缩端所在主机的接口地址。 |
-| `collector.port` / `terminal.port` | `6767` / `7676` | 压缩端分别为采集端和终端监听的 TCP 端口。 |
-| `compression.algorithm` | `gzip` | 选择 `gzip`、`none` 或已登记的插件名称。 |
-| `compression.gzip_level` | `1` | `1`–`9`，用于 `gzip` 模式。 |
-| `compression.plugins` | `{}` | 插件名称及工厂函数配置。见 [开发者指南](plugins.md)。 |
+| 配置文件 | 字段 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `config.yaml` | `collector.protocol` / `terminal.protocol` | `websocket` | 两端可分别选择 `websocket`（`ws://`）、`http`（HTTP/1.1）或 `http2`（明文 HTTP/2，h2c）。 |
+| `config.yaml` | `collector.host` / `terminal.host` | `127.0.0.1` | 绑定的 IPv4 或 IPv6 地址。跨主机接入时，配置压缩端所在主机的接口地址。 |
+| `config.yaml` | `collector.port` / `terminal.port` | `6767` / `7676` | 压缩端分别为采集端和终端监听的 TCP 端口。 |
+| `algorithms.yaml` | `compression.algorithm` | `gzip` | 选择 `gzip`、`none` 或已登记的插件名称。 |
+| `algorithms.yaml` | `compression.gzip_level` | `1` | `1`–`9`，用于 `gzip` 模式。 |
+| `algorithms.yaml` | `compression.plugins` | `{}` | 插件名称及工厂函数配置。见 [开发者指南](plugins.md)。 |
 
 旧配置中的 `upstream` 和 `downstream` 仍可读取，分别对应 `collector` 和 `terminal`。同一端点使用一个键即可，配置写回时会采用新名称。
 
@@ -66,7 +70,7 @@
 
 Windows 下将 `.venv/bin/python` 换成 `.\.venv\Scripts\python.exe`。压缩端也可通过 `.\start.bat serve --non-interactive --config config.example.yaml` 启动。
 
-两个客户端默认读取当前目录的 `config.yaml`，该文件缺失时使用 `127.0.0.1` 和默认端口 `6767`、`7676`。显式指定的 YAML 需要存在。测试自定义算法时，三个终端都使用登记了该算法的 YAML。[插件演示](plugins.md#登记和演示)
+两个客户端默认读取当前目录的 `config.yaml`，该文件缺失时使用 `127.0.0.1` 和默认端口 `6767`、`7676`。显式指定的 YAML 需要存在。测试自定义算法时，压缩端和终端读取登记了该算法的配置，采集端只读取连接配置。[插件演示](plugins.md#登记和演示)
 
 采集端默认连续发送。每批独立随机选择大小，范围为 1 字节到 `--max-bytes` 指定的上限，含两个端点。上限默认 1,048,576 字节（1 MiB），数据以随机中文为主。追加 `--max-bytes 64 --interval 0.5 --count 3` 可每隔半秒发送一批 1–64 字节的数据，累计发送三批后退出。
 

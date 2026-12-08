@@ -10,7 +10,7 @@ from websockets.exceptions import WebSocketException
 
 from t2tpacker.packet import MAX_MESSAGE_SIZE
 
-from ._config import load_demo_config
+from ._config import load_demo_connections
 from ._connection import connect_to_compressor
 from ._http import HTTPCollector
 from ._traffic import TransferReport, format_bytes
@@ -72,7 +72,7 @@ async def send_batches(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="T2TPacker 采集端（随机批次大小）")
-    parser.add_argument("--config", type=Path, help="YAML 配置路径（默认 config.yaml）")
+    parser.add_argument("--config", type=Path, help="连接配置路径（默认 config.yaml）")
     parser.add_argument("--interval", type=float, default=0.0, help="批次间隔秒数（默认连续发送）")
     parser.add_argument("--count", type=int, help="发送批数（默认持续发送）")
     parser.add_argument(
@@ -88,7 +88,7 @@ def main() -> int:
         parser.error(f"--max-bytes 必须在 1 到 {MAX_MESSAGE_SIZE} 之间")
 
     try:
-        config = load_demo_config(args.config)
+        config = load_demo_connections(args.config)
         asyncio.run(send_batches(
             config.collector.connect_url, args.interval, args.count, args.max_bytes,
             protocol=config.collector.protocol,

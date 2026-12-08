@@ -2,9 +2,9 @@
 
 ![T2TPacker 实时数据压缩中间件，金属鱼正在打包数据](assets/banner.jpg)
 
-T2TPacker 是 Python 实时数据压缩中间件。采集端发送原始数据，压缩端逐批处理并封装，终端接收并复原数据。采集端和终端可分别选择 WebSocket、HTTP/1.1 或 HTTP/2。
+T2TPacker 是 Python 实时数据压缩中间件。采集端发送原始数据，压缩端逐批处理并封装，终端接收并复原数据。采集端和终端可分别选择 WebSocket、HTTP/1.1 或 HTTP/2。[配置连接协议](#选择连接协议)
 
-**可自定义压缩算法**。在 YAML 中登记 Python 插件，压缩端启动时即可在 `gzip`、`none` 和已登记的算法之间选择。[自定义算法接入教程](#接入自定义压缩算法)
+**可自定义压缩算法**。在 `algorithms.yaml` 中登记 Python 插件，压缩端启动时即可在 `gzip`、`none` 和已登记的算法之间选择。[自定义算法接入教程](#接入自定义压缩算法)
 
 | 接口 | 默认监听地址 |
 | --- | --- |
@@ -33,13 +33,26 @@ python -m t2tpacker
 
 ### 交互式启动
 
-首次启动时，如果当前目录没有 `config.yaml`，压缩端会询问是否修改采集端和终端的监听 IP。每次启动时选择 `1` 使用 `gzip`，或选择 `2` 使用 `none`。直接回车沿用上次保存的模式，首次默认 `gzip`。选定的模式会写入本地配置。
+首次启动时，如果当前目录没有 `config.yaml`，压缩端会询问是否修改采集端和终端的监听 IP。每次启动时选择 `1` 使用 `gzip`，或选择 `2` 使用 `none`。直接回车沿用已配置的模式，首次默认 `gzip`。默认将所选模式保存到 `algorithms.yaml`。
+
+| 本地配置 | 内容 |
+| --- | --- |
+| `config.yaml` | 采集端和终端的协议、IP 和端口。[连接配置模板](config.example.yaml) |
+| `algorithms.yaml` | 当前压缩模式、gzip 级别和插件登记。[算法配置模板](algorithms.example.yaml) |
 
 用另外两个命令行窗口运行 `python -m demo.terminal` 和 `python -m demo.collector`。采集端连续发送随机大小的批次，`--max-bytes` 可设置单批上限，默认 1 MiB。终端显示累计接收量和复原量，添加 `--show-data` 可同时查看复原内容。连接失败或断开时，两端会等待并自动重连。三个进程均可按 Ctrl+C 退出。[三端演示命令](doc/usage.md#三端演示)
 
 ### 选择连接协议
 
-默认使用 `websocket`。在同一份 YAML 中分别设置 `collector.protocol` 和 `terminal.protocol`，可选择 `http`（HTTP/1.1）或 `http2`（明文 HTTP/2，h2c），也可混用。例如，采集端用 HTTP/1.1，终端用 HTTP/2。
+在 `config.yaml` 中分别设置 `collector.protocol` 和 `terminal.protocol`。两端可以混用不同协议，默认端口分别为 `6767` 和 `7676`。
+
+| 配置值 | 连接方式 |
+| --- | --- |
+| `websocket` | WebSocket（`ws://`，默认） |
+| `http` | HTTP/1.1（`http://`） |
+| `http2` | 明文 HTTP/2（h2c，`http://`） |
+
+下面的配置让采集端使用 HTTP/1.1，终端使用 HTTP/2。
 
 ```yaml
 collector:
@@ -48,7 +61,17 @@ terminal:
   protocol: http2
 ```
 
-已有环境可运行 `python -m pip install -r requirements.txt` 获取 HTTP 依赖。保存配置后，压缩端、采集端和终端使用同一份 YAML 启动。[HTTP 请求与流式格式](doc/usage.md#http-接入)
+已有环境先运行 `python -m pip install -r requirements.txt` 安装新增依赖，然后用同一份 `config.yaml` 重启压缩端、采集端和终端。演示客户端会读取各自的协议设置。
+
+### HTTP 设备接入
+
+| 角色 | 请求 | 用途 |
+| --- | --- | --- |
+| 采集端 | `POST /data` | 每次请求发送一条原始记录，上限 1 MiB。`text/*` 按 UTF-8 处理，其余按二进制处理。压缩端将记录交给响应流后返回 `204`。 |
+| 采集端 | `HEAD /data` | 检查终端是否就绪。就绪返回 `204`，否则返回 `503`。 |
+| 终端 | `GET /stream` | 持续读取 `application/x-t2tp-stream` 响应。每条记录由 4 字节大端长度和对应的 T2TP 数据包组成。 |
+
+接入 `http2` 端点时，客户端需支持明文 HTTP/2。用支持 HTTP/2 的 curl 直连时，可传入 `--http2-prior-knowledge`。[HTTP 接入细节](doc/usage.md#http-接入)
 
 ## 接入自定义压缩算法
 
@@ -65,7 +88,7 @@ def decompress(self, data: bytes, *, max_output_size: int) -> bytes: ...
 
 ### 2. 在 YAML 中登记并选用算法
 
-以下配置选择仓库自带的 zlib 插件。接入自己的实现时，将 `factory` 改为对应的 `模块路径:工厂函数`。例如 `algorithm/my_codec.py` 对应 `algorithm.my_codec:create_codec`。[可直接运行的示例配置](algorithm/example.yaml)
+`algorithms.example.yaml` 已登记仓库自带的 zlib 插件。首次配置时，将模板复制为与 `config.yaml` 同目录的 `algorithms.yaml`。已有本地算法文件时，可把示例的 `example.zlib.v1` 条目加入 `compression.plugins`。接入自己的实现时，在同一处用新名称登记 `factory` 和 `options`。例如 `algorithm/my_codec.py` 对应 `algorithm.my_codec:create_codec`。[算法配置模板](algorithms.example.yaml)
 
 ```yaml
 compression:
@@ -77,17 +100,17 @@ compression:
         level: 1
 ```
 
-`compression.algorithm` 决定压缩端启动时使用的算法，也可以在交互菜单中切换。终端按数据包中的算法名称解码，因此要登记同名、兼容的插件，并提供解码需要的选项。修改 YAML 后，重启使用该配置的进程。
+`compression.algorithm` 决定压缩端发送的数据格式，也可以在交互菜单中切换。模板默认选择 `gzip`，设为上例的 `example.zlib.v1` 后就会发送 zlib 压缩的 T2TP 数据包。终端读取同一份算法配置，并按数据包里的算法标记解压。压缩端和终端也可用 `--algorithms 路径` 读取其他算法文件。显式指定的算法文件作为只读配置，交互菜单中的选择只对本次运行生效。[配置加载与旧版迁移](doc/usage.md#配置和启动)
 
 ### 3. 用三个窗口验证
 
-在项目根目录分别运行以下命令。采集端发送三批模拟数据，终端显示复原内容和累计字节数。Windows 可将 `.venv/bin/python` 换成 `.\.venv\Scripts\python.exe`。
+将本地 `algorithms.yaml` 的 `compression.algorithm` 设为 `example.zlib.v1`。如果还没有 `config.yaml`，可从 `config.example.yaml` 复制。随后在项目根目录的三个窗口分别运行以下命令。压缩端和终端会自动读取 `algorithms.yaml`。采集端发送三批模拟数据，终端显示复原内容和累计字节数。
 
 ```bash
 # 压缩端
-python -m t2tpacker serve --non-interactive --config algorithm/example.yaml
+python -m t2tpacker serve --non-interactive --config config.yaml
 # 终端
-python -m demo.terminal --config algorithm/example.yaml --show-data
+python -m demo.terminal --config config.yaml --show-data
 # 采集端
-python -m demo.collector --config algorithm/example.yaml --max-bytes 64 --count 3
+python -m demo.collector --config config.yaml --max-bytes 64 --count 3
 ```
