@@ -1,10 +1,55 @@
 import asyncio
 import logging
+import signal
 import sys
-from contextlib import asynccontextmanager, suppress
-from threading import Lock
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
+from ipaddress import ip_address
+from threading import Lock, current_thread, main_thread
+from types import FrameType
 from typing import TextIO
 from unicodedata import east_asian_width
+
+
+TERMINAL_PEER_PORT_HEADER = "x-t2tp-terminal-peer-port"
+STATUS_HEADER = "x-t2tp-status"
+TERMINAL_UNAVAILABLE_STATUS = "terminal-unavailable"
+TERMINAL_UNAVAILABLE_REASON = "terminal unavailable"
+EXIT_SHORTCUT_HINT = "按 Ctrl+C 或 Ctrl+Z 退出" if hasattr(signal, "SIGTSTP") else "按 Ctrl+C 退出"
+
+
+@contextmanager
+def exit_on_ctrl_z() -> Iterator[None]:
+    suspend = getattr(signal, "SIGTSTP", None)
+    if suspend is None or current_thread() is not main_thread():
+        yield
+        return
+
+    def exit_instead_of_suspending(_: int, frame: FrameType | None) -> None:
+        # During asyncio.run(), its SIGINT handler cancels the main task and closes the listeners.
+        interrupt = signal.getsignal(signal.SIGINT)
+        if callable(interrupt):
+            interrupt(signal.SIGINT, frame)
+        else:
+            raise KeyboardInterrupt
+
+    previous = signal.signal(suspend, exit_instead_of_suspending)
+    try:
+        yield
+    finally:
+        signal.signal(suspend, previous)
+
+
+def loopback_peer_port(address: object) -> int | None:
+    if isinstance(address, tuple) and len(address) >= 2:
+        host, port = address[:2]
+        if isinstance(host, str) and type(port) is int and 1 <= port <= 65535:
+            try:
+                if ip_address(host).is_loopback:
+                    return port
+            except ValueError:
+                return None
+    return None
 
 
 class ConnectionStatus:

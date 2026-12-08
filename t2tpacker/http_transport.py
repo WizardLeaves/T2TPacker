@@ -10,6 +10,12 @@ from hypercorn.typing import ASGIReceiveCallable, ASGISendCallable, HTTPScope, S
 
 from .config import Endpoint
 from .packet import MAX_MESSAGE_SIZE, STREAM_LENGTH
+from .terminal import (
+    STATUS_HEADER,
+    TERMINAL_PEER_PORT_HEADER,
+    TERMINAL_UNAVAILABLE_REASON,
+    TERMINAL_UNAVAILABLE_STATUS,
+)
 
 if TYPE_CHECKING:
     from .relay import Relay
@@ -24,10 +30,20 @@ STREAM_TYPE = b"application/x-t2tp-stream"
 STREAM_CHUNK_SIZE = 16 * 1024
 
 
-async def reply(send: ASGISendCallable, status: int, body: bytes = b"") -> None:
+async def reply(
+    send: ASGISendCallable, status: int, body: bytes = b"", *, extra_headers: tuple[tuple[bytes, bytes], ...] = (),
+) -> None:
     headers = [(b"content-type", b"text/plain; charset=utf-8")] if body else []
+    headers.extend(extra_headers)
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": body})
+
+
+async def reply_terminal_unavailable(send: ASGISendCallable) -> None:
+    await reply(
+        send, HTTPStatus.SERVICE_UNAVAILABLE, (TERMINAL_UNAVAILABLE_REASON + "\n").encode(),
+        extra_headers=((STATUS_HEADER.encode(), TERMINAL_UNAVAILABLE_STATUS.encode()),),
+    )
 
 
 class HTTPRecordStream:
@@ -106,7 +122,7 @@ class HTTPTransport:
 
     async def accept_collector(self, scope: HTTPScope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
         if not self.relay.terminal_ready():
-            await reply(send, HTTPStatus.SERVICE_UNAVAILABLE, b"terminal unavailable\n")
+            await reply_terminal_unavailable(send)
             return
         if scope["method"] == "HEAD":
             await reply(send, HTTPStatus.NO_CONTENT)
@@ -143,13 +159,15 @@ class HTTPTransport:
             if forwarded:
                 await reply(send, HTTPStatus.NO_CONTENT)
             else:
-                await reply(send, HTTPStatus.SERVICE_UNAVAILABLE, b"terminal unavailable\n")
+                await reply_terminal_unavailable(send)
 
     async def accept_terminal(self, scope: HTTPScope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
         stream = HTTPRecordStream(send)
         terminal = self.relay.attach_terminal(scope.get("client"), stream.send_packet, stream.is_open)
         if terminal is None:
-            await reply(send, HTTPStatus.SERVICE_UNAVAILABLE, b"terminal already connected\n")
+            peer_port = self.relay.occupied_terminal_port(scope.get("client"))
+            headers = ((TERMINAL_PEER_PORT_HEADER.encode(), str(peer_port).encode()),) if peer_port is not None else ()
+            await reply(send, HTTPStatus.SERVICE_UNAVAILABLE, b"terminal already connected\n", extra_headers=headers)
             return
 
         async def wait_for_disconnect() -> None:
@@ -201,7 +219,7 @@ class BoundConfig(HypercornConfig):
 
 
 @asynccontextmanager
-async def listen_http(label: str, endpoint: Endpoint, relay: "Relay", shutdown: asyncio.Event, *, collector: bool):
+async def listen_http(endpoint: Endpoint, relay: "Relay", shutdown: asyncio.Event, *, collector: bool):
     config = BoundConfig(endpoint.bind)
     transport = HTTPTransport(relay, collector, endpoint.protocol, shutdown)
     worker = asyncio.create_task(serve(transport, config, shutdown_trigger=shutdown.wait, mode="asgi"))
@@ -212,8 +230,6 @@ async def listen_http(label: str, endpoint: Endpoint, relay: "Relay", shutdown: 
             worker.result()
             raise OSError("HTTP listener stopped before startup")
         yield worker
-    except OSError as exc:
-        raise OSError(f"{label}监听 {endpoint.url} 失败 · {exc}") from exc
     finally:
         shutdown.set()
         bound.cancel()

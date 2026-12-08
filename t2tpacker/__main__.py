@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,14 +12,16 @@ from .config import (
     DEFAULT_CONFIG_PATH,
     Config,
     Connections,
+    Endpoint,
     default_algorithms_path,
     load_config,
     read_host,
     save_algorithms,
     save_config,
 )
-from .relay import listen
-from .terminal import ConnectionStatus, StatusLogHandler
+from .port_conflicts import offer_port_release
+from .relay import PortConflict, listen
+from .terminal import EXIT_SHORTCUT_HINT, ConnectionStatus, StatusLogHandler, exit_on_ctrl_z
 
 
 def ask_host(label: str, default: str) -> str:
@@ -85,14 +88,15 @@ def interactive_config(path: Path, algorithms_path: Path | None = None) -> tuple
     return config, registry
 
 
-async def run(config: Config, registry: CodecRegistry, status: ConnectionStatus) -> None:
+async def run(
+    config: Config, registry: CodecRegistry, status: ConnectionStatus, *,
+    prompt_for: frozenset[Endpoint] = frozenset(), last_error: str | None = None,
+) -> None:
     def show_waiting(collector: bool, terminal: bool) -> None:
         connections = ((collector, "等待采集端连接中"), (terminal, "等待终端连接中"))
         status.set_waiting(*(prompt for connected, prompt in connections if not connected))
 
-    last_error = None
     async with status.active():
-        status.message("按 Ctrl+C 退出")
         while True:
             try:
                 async with listen(config, registry, observer=show_waiting) as http_tasks:
@@ -107,10 +111,13 @@ async def run(config: Config, registry: CodecRegistry, status: ConnectionStatus)
                 if error != last_error:
                     logging.warning("%s", error)
                     last_error = error
-                status.set_waiting("等待压缩端监听中")
+                if isinstance(exc, PortConflict) and exc.endpoint in prompt_for:
+                    raise
+                status.set_waiting("正在重试启动压缩端")
                 await asyncio.sleep(1)
 
 
+@exit_on_ctrl_z()
 def main() -> int:
     parser = argparse.ArgumentParser(description="T2TPacker 压缩端")
     parser.add_argument(
@@ -140,14 +147,25 @@ def main() -> int:
     except (OSError, ValueError) as exc:
         parser.error(f"配置错误 · {exc}")
 
+    prompt_for = frozenset()
+    if not args.non_interactive and sys.stdin is not None and sys.stdin.isatty():
+        prompt_for = frozenset((config.collector, config.terminal))
+    last_error = None
+    status.message(EXIT_SHORTCUT_HINT)
     try:
-        asyncio.run(run(config, registry, status))
+        while True:
+            try:
+                asyncio.run(run(config, registry, status, prompt_for=prompt_for, last_error=last_error))
+                return 0
+            except PortConflict as exc:
+                prompt_for -= {exc.endpoint}
+                last_error = str(exc)
+                offer_port_release(exc.endpoint)
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, WebSocketException) as exc:
         logging.error("运行失败 · %s", exc)
         return 1
-    return 0
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
 from t2tpacker.packet import MAX_MESSAGE_SIZE
+from t2tpacker.terminal import exit_on_ctrl_z
 
 from ._config import load_demo_connections
 from ._connection import connect_to_compressor
@@ -70,6 +71,7 @@ async def send_batches(
     await connect_to_compressor(url, send_session, protocol=protocol)
 
 
+@exit_on_ctrl_z()
 def main() -> int:
     parser = argparse.ArgumentParser(description="T2TPacker 采集端（随机批次大小）")
     parser.add_argument("--config", type=Path, help="连接配置路径（默认 config.yaml）")

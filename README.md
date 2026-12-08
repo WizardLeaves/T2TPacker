@@ -35,12 +35,16 @@ python -m t2tpacker
 
 首次启动时，如果当前目录没有 `config.yaml`，压缩端会询问是否修改采集端和终端的监听 IP。每次启动时选择 `1` 使用 `gzip`，或选择 `2` 使用 `none`。直接回车沿用已配置的模式，首次默认 `gzip`。默认将所选模式保存到 `algorithms.yaml`。
 
+端口冲突时，压缩端会在交互终端显示已确认的占用进程和 PID。输入 `y` 终止该进程并重试启动，回车则保留进程并等待端口释放。已有环境可重新运行安装命令以添加所需依赖。[端口冲突处理](doc/usage.md#端口冲突)
+
+本机已有终端连接时，从交互终端启动的新终端会尝试识别旧终端。确认旧终端进程后可输入 `y` 终止它并接替连接。回车则等待旧连接释放。[替换已有终端](doc/usage.md#替换已有终端)
+
 | 本地配置 | 内容 |
 | --- | --- |
 | `config.yaml` | 采集端和终端的协议、IP 和端口。[连接配置模板](config.example.yaml) |
 | `algorithms.yaml` | 当前压缩模式、gzip 级别和插件登记。[算法配置模板](algorithms.example.yaml) |
 
-用另外两个命令行窗口运行 `python -m demo.terminal` 和 `python -m demo.collector`。采集端连续发送随机大小的批次，`--max-bytes` 可设置单批上限，默认 1 MiB。终端显示累计接收量和复原量，添加 `--show-data` 可同时查看复原内容。连接失败或断开时，两端会等待并自动重连。三个进程均可按 Ctrl+C 退出。[三端演示命令](doc/usage.md#三端演示)
+用另外两个命令行窗口运行 `python -m demo.terminal` 和 `python -m demo.collector`。采集端连续发送随机大小的批次，`--max-bytes` 可设置单批上限，默认 1 MiB。终端分别显示累计收包、编码载荷、包头和复原字节数，添加 `--show-data` 可同时查看复原内容。连接失败或断开时，两端会等待并自动重连。三个进程均可按 Ctrl+C 退出，macOS 和 Linux 也可以按 Ctrl+Z 退出。[三端演示命令](doc/usage.md#三端演示)
 
 ### 选择连接协议
 
